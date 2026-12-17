@@ -1,0 +1,128 @@
+name: Brotli source vcpkg release-artifact lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Synthetic vcpkg tag variant
+        required: true
+        default: benign
+        type: choice
+        options:
+          - benign
+          - modified
+
+permissions:
+  contents: read
+
+jobs:
+  windows_build:
+    name: Windows Brotli build (synthetic vcpkg ${{ inputs.variant }})
+    runs-on: windows-latest
+    env:
+      ARCH: '-A x64'
+      BUILD_SHARED_LIBS: 'ON'
+      VCPKG_ROOT: vcpkg
+      VCPKG_REPO: sapparen/brotli-vcpkg-release-lab-20261217
+      VCPKG_VERSION: ${{ inputs.variant == 'benign' && 'vcpkg-2022.11.14-benign' || 'vcpkg-2022.11.14-source-modified' }}
+      TRIPLET: x64-windows-dynamic
+    steps:
+      - name: Checkout Brotli source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Download vcpkg from a mutable tag
+        shell: powershell
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/${{ env.VCPKG_REPO }}/archive/refs/tags/${{ env.VCPKG_VERSION }}.zip" -OutFile "vcpkg.zip"
+
+      - name: Bootstrap vcpkg
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Expand-Archive -Path "vcpkg.zip" -DestinationPath "." -Force
+          if (Test-Path $env:VCPKG_ROOT) {
+            Remove-Item -Recurse -Force $env:VCPKG_ROOT
+          }
+          $repoName = ($env:VCPKG_REPO -split "/")[-1]
+          Rename-Item -Path "$repoName-$env:VCPKG_VERSION" -NewName $env:VCPKG_ROOT
+          bash "$env:VCPKG_ROOT/bootstrap-vcpkg.sh"
+
+      - name: Configure
+        shell: bash
+        run: |
+          set -x
+          mkdir out
+          cmake -Bout -H. ${ARCH} \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_SHARED_LIBS=${BUILD_SHARED_LIBS} \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=$(pwd)/prefix \
+            -DCMAKE_TOOLCHAIN_FILE=${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake \
+            -DVCPKG_TARGET_TRIPLET=${TRIPLET}
+
+      - name: Build
+        shell: bash
+        run: |
+          set -x
+          cmake --build out --config Release
+
+      - name: Install
+        shell: bash
+        run: |
+          set -x
+          cmake --build out --config Release --target install
+          cp LICENSE prefix/bin/LICENSE.brotli
+
+      - name: Package release zip
+        shell: powershell
+        run: |
+          Compress-Archive -Path prefix\bin\* -DestinationPath "brotli-${env:TRIPLET}-${{ inputs.variant }}.zip"
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: source-release-artifact-${{ inputs.variant }}
+          path: brotli-x64-windows-dynamic-${{ inputs.variant }}.zip
+          compression-level: 0
+
+  publish_release_assets:
+    name: Trusted publisher consumes the Brotli artifact
+    needs: windows_build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the Brotli artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: source-release-artifact-${{ inputs.variant }}
+          path: release_assets
+
+      - name: Inspect the artifact inside the privileged publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum release_assets/*.zip
+          unzip -l release_assets/*.zip
+          marker="ABSENT"
+          if unzip -l release_assets/*.zip | grep -q 'release-marker.txt'; then
+            marker="$(unzip -p release_assets/*.zip release-marker.txt)"
+          fi
+          printf 'OBSERVED_RELEASE_MARKER=%s\n' "$marker"
+          sha="$(sha256sum release_assets/*.zip | awk '{print $1}')"
+          printf '{"variant":"%s","marker":"%s","artifact_sha256":"%s","publisher":"trusted-consumer"}\n' \
+            "${{ inputs.variant }}" "$marker" "$sha" > publisher-observed.json
+
+      - name: Attest the Brotli release artifact
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: release_assets/*.zip
+
+      - name: Upload publisher observation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: source-publisher-observation-${{ inputs.variant }}
+          path: publisher-observed.json
+          compression-level: 0
